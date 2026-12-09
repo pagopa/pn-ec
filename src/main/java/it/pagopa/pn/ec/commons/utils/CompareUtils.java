@@ -4,6 +4,7 @@ import it.pagopa.pn.ec.rest.v1.dto.*;
 
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 
 import static java.time.temporal.ChronoUnit.SECONDS;
 
@@ -14,10 +15,23 @@ public class CompareUtils {
     }
 
     public static boolean isSameEvent(List<EventsDto> lastEvents, DigitalProgressStatusDto newEvent, String nextStatus) {
-        return lastEvents.stream().map(EventsDto::getDigProgrStatus).anyMatch(lastEvent -> lastEvent.getEventTimestamp().equals(newEvent.getEventTimestamp().truncatedTo(SECONDS))
-                && lastEvent.getStatus().equals(nextStatus) && lastEvent.getGeneratedMessage() != null
-                && lastEvent.getGeneratedMessage().getId().equals(newEvent.getGeneratedMessage().getId())
-                && lastEvent.getGeneratedMessage().getSystem().equals(newEvent.getGeneratedMessage().getSystem()));
+        return findSameEvent(lastEvents, newEvent, nextStatus).isPresent();
+    }
+
+    public static Optional<EventsDto> findSameEvent(List<EventsDto> lastEvents, DigitalProgressStatusDto newEvent, String nextStatus) {
+        return lastEvents.stream().filter(event -> {
+            var lastEvent = event.getDigProgrStatus();
+            return lastEvent.getEventTimestamp().equals(newEvent.getEventTimestamp().truncatedTo(SECONDS))
+                    && lastEvent.getStatus().equals(nextStatus)
+                    && isSameGeneratedMessage(lastEvent.getGeneratedMessage(), newEvent.getGeneratedMessage());
+        }).findFirst();
+    }
+
+    private static boolean isSameGeneratedMessage(GeneratedMessageDto lastMessage, GeneratedMessageDto newMessage) {
+        if (lastMessage == null || newMessage == null) {
+            return lastMessage == null && newMessage == null;
+        }
+        return lastMessage.getId().equals(newMessage.getId()) && lastMessage.getSystem().equals(newMessage.getSystem());
     }
 
     public static boolean isSameEvent(PaperProgressStatusDto lastEvent, PaperProgressStatusDto newEvent, String nextStatus) {

@@ -4,12 +4,14 @@ import it.pagopa.pn.ec.rest.v1.dto.*;
 import it.pagopa.pn.ec.testutils.annotation.SpringBootTestWebEnv;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
-import org.springframework.test.context.bean.override.mockito.MockitoBean;
 
 import java.time.OffsetDateTime;
 import java.time.temporal.ChronoUnit;
 import java.util.List;
+import java.util.Optional;
 
+import static it.pagopa.pn.ec.commons.constant.Status.ADDRESS_ERROR;
+import static it.pagopa.pn.ec.commons.constant.Status.ERROR;
 import static it.pagopa.pn.ec.commons.constant.Status.SENT;
 
 @SpringBootTestWebEnv
@@ -26,6 +28,125 @@ class CompareUtilsTest {
 
         boolean isSameEvent = CompareUtils.isSameEvent(List.of(eventsDto), digitalProgressStatusDto, SENT.getStatusTransactionTableCompliant());
         Assertions.assertTrue(isSameEvent);
+    }
+
+    @Test
+    void findSameEventDigitalFoundAmongMultipleEvents() {
+        OffsetDateTime now = OffsetDateTime.now().truncatedTo(ChronoUnit.SECONDS);
+        DigitalProgressStatusDto newEvent = new DigitalProgressStatusDto()
+                .status(SENT.getStatusTransactionTableCompliant())
+                .generatedMessage(new GeneratedMessageDto().id("id").system("system"))
+                .eventTimestamp(now);
+        EventsDto otherEvent = new EventsDto().digProgrStatus(new DigitalProgressStatusDto()
+                .status(SENT.getStatusTransactionTableCompliant())
+                .generatedMessage(new GeneratedMessageDto().id("otherId").system("system"))
+                .eventTimestamp(now.minusMinutes(1)));
+        EventsDto sameEvent = new EventsDto().digProgrStatus(new DigitalProgressStatusDto()
+                .status(SENT.getStatusTransactionTableCompliant())
+                .generatedMessage(new GeneratedMessageDto().id("id").system("system"))
+                .eventTimestamp(now));
+        EventsDto laterEvent = new EventsDto().digProgrStatus(new DigitalProgressStatusDto()
+                .status(ERROR.getStatusTransactionTableCompliant())
+                .generatedMessage(new GeneratedMessageDto().id("laterId").system("system"))
+                .eventTimestamp(now.plusMinutes(1)));
+
+        Optional<EventsDto> found = CompareUtils.findSameEvent(List.of(otherEvent, sameEvent, laterEvent), newEvent, SENT.getStatusTransactionTableCompliant());
+
+        Assertions.assertTrue(found.isPresent());
+        Assertions.assertSame(sameEvent, found.get());
+    }
+
+    @Test
+    void findSameEventDigitalNotFound() {
+        OffsetDateTime now = OffsetDateTime.now().truncatedTo(ChronoUnit.SECONDS);
+        DigitalProgressStatusDto newEvent = new DigitalProgressStatusDto()
+                .status(SENT.getStatusTransactionTableCompliant())
+                .generatedMessage(new GeneratedMessageDto().id("id").system("system"))
+                .eventTimestamp(now);
+        EventsDto otherEvent = new EventsDto().digProgrStatus(new DigitalProgressStatusDto()
+                .status(SENT.getStatusTransactionTableCompliant())
+                .generatedMessage(new GeneratedMessageDto().id("otherId").system("system"))
+                .eventTimestamp(now));
+
+        Optional<EventsDto> found = CompareUtils.findSameEvent(List.of(otherEvent), newEvent, SENT.getStatusTransactionTableCompliant());
+
+        Assertions.assertTrue(found.isEmpty());
+    }
+
+    @Test
+    void findSameEventDigitalWithNullGeneratedMessageInList() {
+        OffsetDateTime now = OffsetDateTime.now().truncatedTo(ChronoUnit.SECONDS);
+        DigitalProgressStatusDto newEvent = new DigitalProgressStatusDto()
+                .status(SENT.getStatusTransactionTableCompliant())
+                .generatedMessage(new GeneratedMessageDto().id("id").system("system"))
+                .eventTimestamp(now);
+        EventsDto eventWithoutGeneratedMessage = new EventsDto().digProgrStatus(new DigitalProgressStatusDto()
+                .status(SENT.getStatusTransactionTableCompliant())
+                .eventTimestamp(now));
+        EventsDto sameEvent = new EventsDto().digProgrStatus(new DigitalProgressStatusDto()
+                .status(SENT.getStatusTransactionTableCompliant())
+                .generatedMessage(new GeneratedMessageDto().id("id").system("system"))
+                .eventTimestamp(now));
+
+        Optional<EventsDto> found = CompareUtils.findSameEvent(List.of(eventWithoutGeneratedMessage, sameEvent), newEvent, SENT.getStatusTransactionTableCompliant());
+
+        Assertions.assertTrue(found.isPresent());
+        Assertions.assertSame(sameEvent, found.get());
+        Assertions.assertTrue(CompareUtils.findSameEvent(List.of(eventWithoutGeneratedMessage), newEvent, SENT.getStatusTransactionTableCompliant()).isEmpty());
+    }
+
+    @Test
+    void findSameEventDigitalStopsAtFirstMatch() {
+        OffsetDateTime now = OffsetDateTime.now().truncatedTo(ChronoUnit.SECONDS);
+        DigitalProgressStatusDto newEvent = new DigitalProgressStatusDto()
+                .status(SENT.getStatusTransactionTableCompliant())
+                .generatedMessage(new GeneratedMessageDto().id("id").system("system"))
+                .eventTimestamp(now);
+        EventsDto sameEvent = new EventsDto().digProgrStatus(new DigitalProgressStatusDto()
+                .status(SENT.getStatusTransactionTableCompliant())
+                .generatedMessage(new GeneratedMessageDto().id("id").system("system"))
+                .eventTimestamp(now));
+        EventsDto laterEventWithoutGeneratedMessageId = new EventsDto().digProgrStatus(new DigitalProgressStatusDto()
+                .status(SENT.getStatusTransactionTableCompliant())
+                .generatedMessage(new GeneratedMessageDto().system("system"))
+                .eventTimestamp(now));
+
+        Optional<EventsDto> found = CompareUtils.findSameEvent(List.of(sameEvent, laterEventWithoutGeneratedMessageId), newEvent, SENT.getStatusTransactionTableCompliant());
+
+        Assertions.assertTrue(found.isPresent());
+        Assertions.assertSame(sameEvent, found.get());
+    }
+
+    @Test
+    void findSameEventDigitalWithoutGeneratedMessageOnBothEvents() {
+        OffsetDateTime now = OffsetDateTime.now().truncatedTo(ChronoUnit.SECONDS);
+        DigitalProgressStatusDto newEvent = new DigitalProgressStatusDto()
+                .status(ADDRESS_ERROR.getStatusTransactionTableCompliant())
+                .eventTimestamp(now);
+        EventsDto sameEvent = new EventsDto().digProgrStatus(new DigitalProgressStatusDto()
+                .status(ADDRESS_ERROR.getStatusTransactionTableCompliant())
+                .eventTimestamp(now));
+
+        Optional<EventsDto> found = CompareUtils.findSameEvent(List.of(sameEvent), newEvent, ADDRESS_ERROR.getStatusTransactionTableCompliant());
+
+        Assertions.assertTrue(found.isPresent());
+        Assertions.assertSame(sameEvent, found.get());
+    }
+
+    @Test
+    void findSameEventDigitalWithGeneratedMessageOnOneEventOnly() {
+        OffsetDateTime now = OffsetDateTime.now().truncatedTo(ChronoUnit.SECONDS);
+        DigitalProgressStatusDto newEventWithoutGeneratedMessage = new DigitalProgressStatusDto()
+                .status(SENT.getStatusTransactionTableCompliant())
+                .eventTimestamp(now);
+        EventsDto eventWithGeneratedMessage = new EventsDto().digProgrStatus(new DigitalProgressStatusDto()
+                .status(SENT.getStatusTransactionTableCompliant())
+                .generatedMessage(new GeneratedMessageDto().id("id").system("system"))
+                .eventTimestamp(now));
+
+        Optional<EventsDto> found = CompareUtils.findSameEvent(List.of(eventWithGeneratedMessage), newEventWithoutGeneratedMessage, SENT.getStatusTransactionTableCompliant());
+
+        Assertions.assertTrue(found.isEmpty());
     }
 
     @Test
