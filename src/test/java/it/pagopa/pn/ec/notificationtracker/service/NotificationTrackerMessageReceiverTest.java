@@ -649,6 +649,27 @@ class NotificationTrackerMessageReceiverTest {
         verify(acknowledgment, times(1)).acknowledgeAsync();
     }
 
+    @Test
+    void pecNtSameEventWithoutGeneratedMessageRedelivered_republishWithoutPatchAndAck() {
+        Mockito.when(acknowledgment.acknowledgeAsync()).thenReturn(CompletableFuture.completedFuture(null));
+        mockStatusDecode();
+        OffsetDateTime eventTimestamp = OffsetDateTime.now().truncatedTo(ChronoUnit.SECONDS);
+        mockGetRichiestaWithEvents(List.of(new EventsDto().digProgrStatus(new DigitalProgressStatusDto().status(ADDRESS_ERROR.getStatusTransactionTableCompliant())
+                                                                                                         .eventTimestamp(eventTimestamp))));
+        NotificationTrackerQueueDto notificationTrackerQueueDto = buildPecQueueDto(ADDRESS_ERROR, eventTimestamp, PEC_DUPLICATE_ID);
+        notificationTrackerQueueDto.getDigitalProgressStatusDto().setGeneratedMessage(null);
+        String pecProcessId = pnEcConfig.getCommons().getTransactionProcess().getPec();
+
+        notificationTrackerMessageReceiver.receivePecObjectMessage(notificationTrackerQueueDto, acknowledgment, "2");
+
+        verify(callMacchinaStati, never()).statusValidation(anyString(), anyString(), anyString(), anyString());
+        verify(gestoreRepositoryCall, never()).patchRichiestaEvent(anyString(), anyString(), any(EventsDto.class));
+        ArgumentCaptor<SingleStatusUpdate> singleStatusUpdateCaptor = ArgumentCaptor.forClass(SingleStatusUpdate.class);
+        verify(putEvents, times(1)).putEventExternal(singleStatusUpdateCaptor.capture(), eq(pecProcessId), anyString());
+        Assertions.assertEquals(eventTimestamp, singleStatusUpdateCaptor.getValue().getDigitalLegal().getEventTimestamp());
+        verify(acknowledgment, times(1)).acknowledgeAsync();
+    }
+
     private EventsDto buildPecEvent(Status status, OffsetDateTime eventTimestamp, String generatedMessageId) {
         return new EventsDto().digProgrStatus(new DigitalProgressStatusDto().status(status.getStatusTransactionTableCompliant())
                                                                            .eventTimestamp(eventTimestamp)

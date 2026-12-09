@@ -22,10 +22,16 @@ public class CompareUtils {
         return lastEvents.stream().filter(event -> {
             var lastEvent = event.getDigProgrStatus();
             return lastEvent.getEventTimestamp().equals(newEvent.getEventTimestamp().truncatedTo(SECONDS))
-                    && lastEvent.getStatus().equals(nextStatus) && lastEvent.getGeneratedMessage() != null
-                    && lastEvent.getGeneratedMessage().getId().equals(newEvent.getGeneratedMessage().getId())
-                    && lastEvent.getGeneratedMessage().getSystem().equals(newEvent.getGeneratedMessage().getSystem());
+                    && lastEvent.getStatus().equals(nextStatus)
+                    && isSameGeneratedMessage(lastEvent.getGeneratedMessage(), newEvent.getGeneratedMessage());
         }).findFirst();
+    }
+
+    private static boolean isSameGeneratedMessage(GeneratedMessageDto lastMessage, GeneratedMessageDto newMessage) {
+        if (lastMessage == null || newMessage == null) {
+            return lastMessage == null && newMessage == null;
+        }
+        return lastMessage.getId().equals(newMessage.getId()) && lastMessage.getSystem().equals(newMessage.getSystem());
     }
 
     public static boolean isSameEvent(PaperProgressStatusDto lastEvent, PaperProgressStatusDto newEvent, String nextStatus) {

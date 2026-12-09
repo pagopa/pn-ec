@@ -10,6 +10,7 @@ import java.time.temporal.ChronoUnit;
 import java.util.List;
 import java.util.Optional;
 
+import static it.pagopa.pn.ec.commons.constant.Status.ADDRESS_ERROR;
 import static it.pagopa.pn.ec.commons.constant.Status.ERROR;
 import static it.pagopa.pn.ec.commons.constant.Status.SENT;
 
@@ -114,6 +115,38 @@ class CompareUtilsTest {
 
         Assertions.assertTrue(found.isPresent());
         Assertions.assertSame(sameEvent, found.get());
+    }
+
+    @Test
+    void findSameEventDigitalWithoutGeneratedMessageOnBothEvents() {
+        OffsetDateTime now = OffsetDateTime.now().truncatedTo(ChronoUnit.SECONDS);
+        DigitalProgressStatusDto newEvent = new DigitalProgressStatusDto()
+                .status(ADDRESS_ERROR.getStatusTransactionTableCompliant())
+                .eventTimestamp(now);
+        EventsDto sameEvent = new EventsDto().digProgrStatus(new DigitalProgressStatusDto()
+                .status(ADDRESS_ERROR.getStatusTransactionTableCompliant())
+                .eventTimestamp(now));
+
+        Optional<EventsDto> found = CompareUtils.findSameEvent(List.of(sameEvent), newEvent, ADDRESS_ERROR.getStatusTransactionTableCompliant());
+
+        Assertions.assertTrue(found.isPresent());
+        Assertions.assertSame(sameEvent, found.get());
+    }
+
+    @Test
+    void findSameEventDigitalWithGeneratedMessageOnOneEventOnly() {
+        OffsetDateTime now = OffsetDateTime.now().truncatedTo(ChronoUnit.SECONDS);
+        DigitalProgressStatusDto newEventWithoutGeneratedMessage = new DigitalProgressStatusDto()
+                .status(SENT.getStatusTransactionTableCompliant())
+                .eventTimestamp(now);
+        EventsDto eventWithGeneratedMessage = new EventsDto().digProgrStatus(new DigitalProgressStatusDto()
+                .status(SENT.getStatusTransactionTableCompliant())
+                .generatedMessage(new GeneratedMessageDto().id("id").system("system"))
+                .eventTimestamp(now));
+
+        Optional<EventsDto> found = CompareUtils.findSameEvent(List.of(eventWithGeneratedMessage), newEventWithoutGeneratedMessage, SENT.getStatusTransactionTableCompliant());
+
+        Assertions.assertTrue(found.isEmpty());
     }
 
     @Test
