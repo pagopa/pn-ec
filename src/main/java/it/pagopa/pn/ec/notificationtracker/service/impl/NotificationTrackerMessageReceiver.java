@@ -2,6 +2,7 @@ package it.pagopa.pn.ec.notificationtracker.service.impl;
 
 import io.awspring.cloud.sqs.annotation.SqsListener;
 import io.awspring.cloud.sqs.annotation.SqsListenerAcknowledgementMode;
+import io.awspring.cloud.sqs.listener.SqsHeaders;
 import io.awspring.cloud.sqs.listener.acknowledgement.Acknowledgement;
 import it.pagopa.pn.commons.utils.MDCUtils;
 import it.pagopa.pn.ec.configurationproperties.PnEcConfig;
@@ -10,6 +11,7 @@ import it.pagopa.pn.ec.commons.model.dto.NotificationTrackerQueueDto;
 import it.pagopa.pn.ec.notificationtracker.service.NotificationTrackerService;
 import lombok.CustomLog;
 import org.slf4j.MDC;
+import org.springframework.messaging.handler.annotation.Header;
 import org.springframework.stereotype.Service;
 import reactor.core.publisher.Mono;
 
@@ -110,7 +112,8 @@ public class NotificationTrackerMessageReceiver {
     }
 
     @SqsListener(value = "${pn.ec.notification-tracker.sqs-queue.stato-pec-name}", acknowledgementMode = SqsListenerAcknowledgementMode.MANUAL)
-    public void receivePecObjectMessage(final NotificationTrackerQueueDto notificationTrackerQueueDto, Acknowledgement acknowledgment) {
+    public void receivePecObjectMessage(final NotificationTrackerQueueDto notificationTrackerQueueDto, Acknowledgement acknowledgment,
+                                        @Header(name = SqsHeaders.MessageSystemAttributes.SQS_APPROXIMATE_RECEIVE_COUNT, required = false) String receiveCount) {
         String concatRequestId = concatRequestId(notificationTrackerQueueDto.getXPagopaExtchCxId(), notificationTrackerQueueDto.getRequestIdx());
         MDC.clear();
         MDC.put(MDC_CORR_ID_KEY, concatRequestId);
@@ -120,7 +123,8 @@ public class NotificationTrackerMessageReceiver {
                                                              transactionProcessProperties.getPec(),
                                                              notificationTrackerSqsName.getStatoPecName(),
                                                              notificationTrackerSqsName.getStatoPecErratoName(),
-                                                             acknowledgment)
+                                                             acknowledgment,
+                                                             parseReceiveCount(receiveCount))
                 .doOnSuccess(result -> log.logEndingProcess(NT_RECEIVE_PEC))
                 .doOnError(throwable -> log.logEndingProcess(NT_RECEIVE_PEC, false, throwable.getMessage(), throwable)))
                 .onErrorResume(SqsMaxTimeElapsedException.class, ex -> {
@@ -221,5 +225,13 @@ public class NotificationTrackerMessageReceiver {
                             return Mono.empty();
                         })
                         .block();
+    }
+
+    private static int parseReceiveCount(String receiveCount) {
+        try {
+            return Integer.parseInt(receiveCount);
+        } catch (NumberFormatException e) {
+            return 1;
+        }
     }
 }

@@ -18,6 +18,7 @@ import lombok.CustomLog;
 import org.jetbrains.annotations.NotNull;
 import org.springframework.stereotype.Service;
 import reactor.core.publisher.Mono;
+import software.amazon.awssdk.services.eventbridge.model.PutEventsResponse;
 import java.time.OffsetDateTime;
 import java.util.*;
 
@@ -56,6 +57,13 @@ public class NotificationTrackerServiceImpl implements NotificationTrackerServic
     @Override
     public Mono<Void> handleRequestStatusChange(NotificationTrackerQueueDto notificationTrackerQueueDto, String processId,
                                                 String ntStatoQueueName, String ntStatoErroreQueueName, Acknowledgement acknowledgment) {
+        return handleRequestStatusChange(notificationTrackerQueueDto, processId, ntStatoQueueName, ntStatoErroreQueueName, acknowledgment, 1);
+    }
+
+    @Override
+    public Mono<Void> handleRequestStatusChange(NotificationTrackerQueueDto notificationTrackerQueueDto, String processId,
+                                                String ntStatoQueueName, String ntStatoErroreQueueName, Acknowledgement acknowledgment,
+                                                int receiveCount) {
         var nextStatus = notificationTrackerQueueDto.getNextStatus();
         var xPagopaExtchCxId = notificationTrackerQueueDto.getXPagopaExtchCxId();
         String sRequestId = notificationTrackerQueueDto.getRequestIdx();
@@ -69,19 +77,33 @@ public class NotificationTrackerServiceImpl implements NotificationTrackerServic
                                     .flatMap(requestDto ->
                                     {
                                         List<EventsDto> eventsList = requestDto.getRequestMetadata().getEventsList();
-                                        boolean isSameEvent = false;
+                                        Optional<EventsDto> sameEvent = Optional.empty();
 
                                         if (!Objects.isNull(eventsList) && !eventsList.isEmpty()) {
 
                                             DigitalProgressStatusDto digitalProgressStatusDto = notificationTrackerQueueDto.getDigitalProgressStatusDto();
 
                                             if (digitalProgressStatusDto != null) {
-                                                isSameEvent = isSameEvent(eventsList, digitalProgressStatusDto, notificationTrackerQueueDto.getNextStatus());
+                                                sameEvent = findSameEvent(eventsList, digitalProgressStatusDto, notificationTrackerQueueDto.getNextStatus());
                                             }
                                         }
 
-                                        log.debug(NT_HANDLE_REQUEST_STATUS_CHANGE + "'{}' - isSameEvent : {}", concatRequestId, isSameEvent);
-                                        return isSameEvent ? Mono.empty() : Mono.just(requestDto);
+                                        log.debug(NT_HANDLE_REQUEST_STATUS_CHANGE + "'{}' - isSameEvent : {}", concatRequestId, sameEvent.isPresent());
+
+                                        if (sameEvent.isPresent()) {
+                                            if (receiveCount <= 1) {
+                                                log.info(NT_HANDLE_REQUEST_STATUS_CHANGE + "'{}' - duplicate discarded", concatRequestId);
+                                                return Mono.<RequestDto>empty();
+                                            }
+                                            var eventToRepublish = sameEvent.get();
+                                            log.info(NT_HANDLE_REQUEST_STATUS_CHANGE + "'{}' - redelivery of an already registered event, republishing", concatRequestId);
+                                            return callMachinaStati.statusDecode(xPagopaExtchCxId, processId, nextStatus)
+                                                                   .filter(decodeResponse -> decodeResponse.getLogicStatus() != null)
+                                                                   .flatMap(decodeResponse -> buildAndPublishEvent(notificationTrackerQueueDto, processId, xPagopaExtchCxId, requestDto, decodeResponse, eventToRepublish))
+                                                                   .then(Mono.<RequestDto>empty());
+                                        }
+
+                                        return Mono.just(requestDto);
                                     })
 //                                  Set status request to start status if is null
                                     .map(requestDto -> {
@@ -127,103 +149,9 @@ public class NotificationTrackerServiceImpl implements NotificationTrackerServic
                                     })
                                     .filter(objects -> objects.getT1().getLogicStatus() != null)
                                     .flatMap(objects -> {
-
-                                        var macchinaStatiDecodeResponseDto=objects.getT1();
-                                        var requestDto=objects.getT2();
-                                        var lastEventIndex = requestDto.getRequestMetadata().getEventsList().size() - 1;
-
-                                        SingleStatusUpdate singleStatusUpdate = new SingleStatusUpdate();
-
-                                        if (notificationTrackerQueueDto.getDigitalProgressStatusDto() != null) {
-
-                                            var lastEventUpdatedDigital = requestDto.getRequestMetadata().getEventsList().get(lastEventIndex).getDigProgrStatus();
-
-                                            DigitalMessageReference digitalMessageReference = null;
-                                            var generatedMessage = lastEventUpdatedDigital.getGeneratedMessage();
-
-                                            if (generatedMessage != null) {
-                                                digitalMessageReference = new DigitalMessageReference();
-                                                digitalMessageReference.setId(generatedMessage.getId());
-                                                digitalMessageReference.setSystem(generatedMessage.getSystem());
-                                                digitalMessageReference.setLocation(generatedMessage.getLocation());
-                                            }
-
-                                            if (transactionProcessProperties.getPec().equals(processId) || transactionProcessProperties.getSercq().equals(processId)) {
-
-                                                LegalMessageSentDetails legalMessageSentDetails = createLegalMessageSentDetails(requestDto, macchinaStatiDecodeResponseDto, lastEventUpdatedDigital, digitalMessageReference);
-
-                                                singleStatusUpdate.setDigitalLegal(legalMessageSentDetails);
-
-                                            } else {
-
-                                                CourtesyMessageProgressEvent courtesyMessageProgressEvent = createCourtesyMessageProgressEvent(requestDto, macchinaStatiDecodeResponseDto, lastEventUpdatedDigital, digitalMessageReference);
-
-                                                singleStatusUpdate.setDigitalCourtesy(courtesyMessageProgressEvent);
-
-                                            }
-                                        } else {
-
-                                            var lastEventUpdatedPaper = requestDto.getRequestMetadata().getEventsList().get(lastEventIndex).getPaperProgrStatus();
-
-                                            PaperProgressStatusEvent paperProgressStatusEvent = createPaperProgressStatusEvent(requestDto, macchinaStatiDecodeResponseDto, lastEventUpdatedPaper);
-
-                                            var attachmentsDetailsList = new ArrayList<AttachmentDetails>();
-
-                                            List<AttachmentsProgressEventDto> attachmentsProgressEventDtolist;
-
-                                            if(!Objects.isNull(lastEventUpdatedPaper.getAttachments())) {
-                                                attachmentsProgressEventDtolist = lastEventUpdatedPaper.getAttachments();
-                                                for (AttachmentsProgressEventDto attachmentsProgressEventDto :
-                                                        attachmentsProgressEventDtolist) {
-                                                    var attachmentsDetails = createAttachmentDetails(attachmentsProgressEventDto);
-                                                    attachmentsDetailsList.add(attachmentsDetails);
-                                                }
-                                            }
-                                            paperProgressStatusEvent.setAttachments(attachmentsDetailsList);
-                                            var lastDiscoveredAddress = lastEventUpdatedPaper.getDiscoveredAddress();
-                                            if (!Objects.isNull(lastDiscoveredAddress)) {
-                                                var discoveredAddress = createDiscoverdAddress(lastDiscoveredAddress);
-                                                paperProgressStatusEvent.setDiscoveredAddress(discoveredAddress);
-                                            }
-
-                                            paperProgressStatusEvent.setClientRequestTimeStamp(lastEventUpdatedPaper.getClientRequestTimeStamp());
-
-                                            singleStatusUpdate.setAnalogMail(paperProgressStatusEvent);
-                                        }
-                                        singleStatusUpdate.setClientId(requestDto.getxPagopaExtchCxId());
-                                        singleStatusUpdate.setEventTimestamp(OffsetDateTime.now());
-
-                                        String detailType = getDetailType(requestDto);
-
-                                        if (transactionProcessProperties.getEmail().equals(processId)) {
-                                            return gestoreRepositoryCall.getClientConfiguration(xPagopaExtchCxId)
-                                                    .switchIfEmpty(Mono.defer(() -> {
-                                                        log.warn("Client non trovato per xPagopaExtchCxId={}", xPagopaExtchCxId);
-                                                        return Mono.error(new RepositoryManagerException.IdClientNotFoundException(xPagopaExtchCxId));
-                                                    }))
-                                                    .flatMap(clientDto -> {
-                                                        log.debug("clientDto: {}", clientDto.getxPagopaExtchCxId());
-                                                        List<String> sesEventsList = clientDto.getSesEventsList();
-                                                        if (sesEventsList == null || sesEventsList.isEmpty()) {
-                                                            sesEventsList = Arrays.stream(sesConfigurationProperties.getEventsListDefault().split(";")).toList();
-                                                            log.debug("SesEventsList null per clientId: {}, uso EventsListDefault: {}", xPagopaExtchCxId, sesEventsList);
-                                                        } else {
-                                                            log.debug("SesEventsList configured for clientId {} = {}", xPagopaExtchCxId, sesEventsList);
-                                                        }
-
-                                                        var logicStatus = macchinaStatiDecodeResponseDto.getLogicStatus();
-                                                        if (sesEventsList.contains(logicStatus)) {
-                                                            log.info("Evento SES {} abilitato per clientId: {}, invio su EventBridge", logicStatus, xPagopaExtchCxId);
-                                                            return putEvents.putEventExternal(singleStatusUpdate, processId, detailType);
-                                                        } else {
-                                                            log.info("Evento SES {} NON abilitato per clientId: {}, skip EventBridge", logicStatus, xPagopaExtchCxId);
-                                                            return Mono.empty();
-                                                        }
-                                                    });
-                                        }
-
-                                        return putEvents.putEventExternal(singleStatusUpdate, processId, detailType);
-
+                                        var eventsList = objects.getT2().getRequestMetadata().getEventsList();
+                                        var lastEvent = eventsList.get(eventsList.size() - 1);
+                                        return buildAndPublishEvent(notificationTrackerQueueDto, processId, xPagopaExtchCxId, objects.getT2(), objects.getT1(), lastEvent);
                                     })
                                     .then()
                                     .doOnError(InvalidNextStatusException.class, throwable -> log.debug(EXCEPTION_IN_PROCESS_FOR, NT_HANDLE_REQUEST_STATUS_CHANGE, concatRequestId, throwable, throwable.getMessage()))
@@ -241,6 +169,102 @@ public class NotificationTrackerServiceImpl implements NotificationTrackerServic
                                     })
                                     .then(Mono.defer(() -> Mono.fromFuture(acknowledgment.acknowledgeAsync())))
                                     .doOnError(throwable -> log.warn(EXCEPTION_IN_PROCESS_FOR, NT_HANDLE_REQUEST_STATUS_CHANGE, concatRequestId, throwable, throwable.getMessage()));
+    }
+
+    private Mono<PutEventsResponse> buildAndPublishEvent(NotificationTrackerQueueDto notificationTrackerQueueDto, String processId, String xPagopaExtchCxId,
+                                                         RequestDto requestDto, MacchinaStatiDecodeResponseDto macchinaStatiDecodeResponseDto, EventsDto eventToPublish) {
+        SingleStatusUpdate singleStatusUpdate = new SingleStatusUpdate();
+
+        if (notificationTrackerQueueDto.getDigitalProgressStatusDto() != null) {
+
+            var lastEventUpdatedDigital = eventToPublish.getDigProgrStatus();
+
+            DigitalMessageReference digitalMessageReference = null;
+            var generatedMessage = lastEventUpdatedDigital.getGeneratedMessage();
+
+            if (generatedMessage != null) {
+                digitalMessageReference = new DigitalMessageReference();
+                digitalMessageReference.setId(generatedMessage.getId());
+                digitalMessageReference.setSystem(generatedMessage.getSystem());
+                digitalMessageReference.setLocation(generatedMessage.getLocation());
+            }
+
+            if (transactionProcessProperties.getPec().equals(processId) || transactionProcessProperties.getSercq().equals(processId)) {
+
+                LegalMessageSentDetails legalMessageSentDetails = createLegalMessageSentDetails(requestDto, macchinaStatiDecodeResponseDto, lastEventUpdatedDigital, digitalMessageReference);
+
+                singleStatusUpdate.setDigitalLegal(legalMessageSentDetails);
+
+            } else {
+
+                CourtesyMessageProgressEvent courtesyMessageProgressEvent = createCourtesyMessageProgressEvent(requestDto, macchinaStatiDecodeResponseDto, lastEventUpdatedDigital, digitalMessageReference);
+
+                singleStatusUpdate.setDigitalCourtesy(courtesyMessageProgressEvent);
+
+            }
+        } else {
+
+            var lastEventUpdatedPaper = eventToPublish.getPaperProgrStatus();
+
+            PaperProgressStatusEvent paperProgressStatusEvent = createPaperProgressStatusEvent(requestDto, macchinaStatiDecodeResponseDto, lastEventUpdatedPaper);
+
+            var attachmentsDetailsList = new ArrayList<AttachmentDetails>();
+
+            List<AttachmentsProgressEventDto> attachmentsProgressEventDtolist;
+
+            if(!Objects.isNull(lastEventUpdatedPaper.getAttachments())) {
+                attachmentsProgressEventDtolist = lastEventUpdatedPaper.getAttachments();
+                for (AttachmentsProgressEventDto attachmentsProgressEventDto :
+                        attachmentsProgressEventDtolist) {
+                    var attachmentsDetails = createAttachmentDetails(attachmentsProgressEventDto);
+                    attachmentsDetailsList.add(attachmentsDetails);
+                }
+            }
+            paperProgressStatusEvent.setAttachments(attachmentsDetailsList);
+            var lastDiscoveredAddress = lastEventUpdatedPaper.getDiscoveredAddress();
+            if (!Objects.isNull(lastDiscoveredAddress)) {
+                var discoveredAddress = createDiscoverdAddress(lastDiscoveredAddress);
+                paperProgressStatusEvent.setDiscoveredAddress(discoveredAddress);
+            }
+
+            paperProgressStatusEvent.setClientRequestTimeStamp(lastEventUpdatedPaper.getClientRequestTimeStamp());
+
+            singleStatusUpdate.setAnalogMail(paperProgressStatusEvent);
+        }
+        singleStatusUpdate.setClientId(requestDto.getxPagopaExtchCxId());
+        singleStatusUpdate.setEventTimestamp(OffsetDateTime.now());
+
+        String detailType = getDetailType(requestDto);
+
+        if (transactionProcessProperties.getEmail().equals(processId)) {
+            return gestoreRepositoryCall.getClientConfiguration(xPagopaExtchCxId)
+                    .switchIfEmpty(Mono.defer(() -> {
+                        log.warn("Client non trovato per xPagopaExtchCxId={}", xPagopaExtchCxId);
+                        return Mono.error(new RepositoryManagerException.IdClientNotFoundException(xPagopaExtchCxId));
+                    }))
+                    .flatMap(clientDto -> {
+                        log.debug("clientDto: {}", clientDto.getxPagopaExtchCxId());
+                        List<String> sesEventsList = clientDto.getSesEventsList();
+                        if (sesEventsList == null || sesEventsList.isEmpty()) {
+                            sesEventsList = Arrays.stream(sesConfigurationProperties.getEventsListDefault().split(";")).toList();
+                            log.debug("SesEventsList null per clientId: {}, uso EventsListDefault: {}", xPagopaExtchCxId, sesEventsList);
+                        } else {
+                            log.debug("SesEventsList configured for clientId {} = {}", xPagopaExtchCxId, sesEventsList);
+                        }
+
+                        var logicStatus = macchinaStatiDecodeResponseDto.getLogicStatus();
+                        if (sesEventsList.contains(logicStatus)) {
+                            log.info("Evento SES {} abilitato per clientId: {}, invio su EventBridge", logicStatus, xPagopaExtchCxId);
+                            return putEvents.putEventExternal(singleStatusUpdate, processId, detailType);
+                        } else {
+                            log.info("Evento SES {} NON abilitato per clientId: {}, skip EventBridge", logicStatus, xPagopaExtchCxId);
+                            return Mono.empty();
+                        }
+                    });
+        }
+
+        return putEvents.putEventExternal(singleStatusUpdate, processId, detailType);
+
     }
 
     @Override
