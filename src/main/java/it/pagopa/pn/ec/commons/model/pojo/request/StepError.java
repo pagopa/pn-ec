@@ -30,7 +30,8 @@ public class StepError {
         PUT_REQUEST_STEP("PUT_REQUEST_STEP"),
         PDF_TRANSFORMATION_STEP("PDF_TRANSFORMATION_STEP"),
         END("END"),
-        EXCEPTION("EXCEPTION");
+        EXCEPTION("EXCEPTION"),
+        EVENT_BRIDGE_PUBLISH_STEP("EVENT_BRIDGE_PUBLISH_STEP");
 
         private String value;
 

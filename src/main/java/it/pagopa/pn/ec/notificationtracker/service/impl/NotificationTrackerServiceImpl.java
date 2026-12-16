@@ -8,6 +8,7 @@ import it.pagopa.pn.ec.commons.exception.RepositoryManagerException;
 import it.pagopa.pn.ec.commons.exception.sqs.SqsMaxTimeElapsedException;
 import it.pagopa.pn.ec.commons.model.dto.MacchinaStatiDecodeResponseDto;
 import it.pagopa.pn.ec.commons.model.dto.NotificationTrackerQueueDto;
+import it.pagopa.pn.ec.commons.model.pojo.request.StepError;
 import it.pagopa.pn.ec.commons.rest.call.ec.gestorerepository.GestoreRepositoryCall;
 import it.pagopa.pn.ec.commons.rest.call.machinestate.CallMacchinaStati;
 import it.pagopa.pn.ec.commons.service.SqsService;
@@ -22,6 +23,7 @@ import software.amazon.awssdk.services.eventbridge.model.PutEventsResponse;
 import java.time.OffsetDateTime;
 import java.util.*;
 
+import static it.pagopa.pn.ec.commons.model.pojo.request.StepError.StepErrorEnum.EVENT_BRIDGE_PUBLISH_STEP;
 import static it.pagopa.pn.ec.commons.utils.CompareUtils.*;
 import static it.pagopa.pn.ec.commons.utils.LogUtils.*;
 import static it.pagopa.pn.ec.commons.utils.RequestUtils.concatRequestId;
@@ -76,12 +78,12 @@ public class NotificationTrackerServiceImpl implements NotificationTrackerServic
                                             return Mono.just(requestDto);
                                         }
 
-                                        if (notificationTrackerQueueDto.isPublishOnly()) {
+                                        if (notificationTrackerQueueDto.getStepError() != null && Objects.equals(notificationTrackerQueueDto.getStepError().getStep(), EVENT_BRIDGE_PUBLISH_STEP)) {
                                             Optional<EventsDto> sameEvent = findSameEvent(eventsList, digitalProgressStatusDto, nextStatus);
-                                            log.debug(NT_HANDLE_REQUEST_STATUS_CHANGE + "'{}' - isSameEvent : {}", concatRequestId, sameEvent.isPresent());
+                                            log.debug(NT_HANDLE_REQUEST_STATUS_CHANGE + "'{}' - findSameEvent : {}", concatRequestId, sameEvent.isPresent());
                                             if (sameEvent.isPresent()) {
                                                 var eventToRepublish = sameEvent.get();
-                                                log.info(NT_HANDLE_REQUEST_STATUS_CHANGE + "'{}' - publishOnly message, publishing the registered event", concatRequestId);
+                                                log.info(NT_HANDLE_REQUEST_STATUS_CHANGE + "'{}' - EVENT_BRIDGE_PUBLISH_STEP message, publishing the registered event", concatRequestId);
                                                 return callMachinaStati.statusDecode(xPagopaExtchCxId, processId, nextStatus)
                                                                        .filter(decodeResponse -> decodeResponse.getLogicStatus() != null)
                                                                        .flatMap(decodeResponse -> publishOrResend(notificationTrackerQueueDto, processId, xPagopaExtchCxId, requestDto, decodeResponse, eventToRepublish, ntStatoQueueName, ntStatoErroreQueueName, concatRequestId))
@@ -176,8 +178,10 @@ public class NotificationTrackerServiceImpl implements NotificationTrackerServic
                     if (!transactionProcessProperties.getPec().equals(processId)) {
                         return Mono.error(throwable);
                     }
-                    log.warn(NT_HANDLE_REQUEST_STATUS_CHANGE + "'{}' - event publication failed, resending as publishOnly: {}", concatRequestId, throwable.getMessage());
-                    notificationTrackerQueueDto.setPublishOnly(true);
+                    log.warn(NT_HANDLE_REQUEST_STATUS_CHANGE + "'{}' - event publication failed, resending with step EVENT_BRIDGE_PUBLISH_STEP: {}", concatRequestId, throwable.getMessage());
+                    var stepError = new StepError();
+                    stepError.setStep(EVENT_BRIDGE_PUBLISH_STEP);
+                    notificationTrackerQueueDto.setStepError(stepError);
                     return resend(notificationTrackerQueueDto, ntStatoQueueName, ntStatoErroreQueueName);
                 });
     }
