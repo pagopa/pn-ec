@@ -150,6 +150,47 @@ class CompareUtilsTest {
     }
 
     @Test
+    void isSameEventDigitalWithoutGeneratedMessageOnBothEvents_false() {
+        OffsetDateTime now = OffsetDateTime.now().truncatedTo(ChronoUnit.SECONDS);
+        DigitalProgressStatusDto newEvent = new DigitalProgressStatusDto()
+                .status(ADDRESS_ERROR.getStatusTransactionTableCompliant())
+                .eventTimestamp(now);
+        EventsDto lastEvent = new EventsDto().digProgrStatus(new DigitalProgressStatusDto()
+                .status(ADDRESS_ERROR.getStatusTransactionTableCompliant())
+                .eventTimestamp(now));
+
+        Assertions.assertFalse(CompareUtils.isSameEvent(List.of(lastEvent), newEvent, ADDRESS_ERROR.getStatusTransactionTableCompliant()));
+    }
+
+    @Test
+    void isSameEventDigitalWithGeneratedMessageOnLastEventOnly_false() {
+        OffsetDateTime now = OffsetDateTime.now().truncatedTo(ChronoUnit.SECONDS);
+        DigitalProgressStatusDto newEventWithoutGeneratedMessage = new DigitalProgressStatusDto()
+                .status(SENT.getStatusTransactionTableCompliant())
+                .eventTimestamp(now);
+        EventsDto lastEventWithGeneratedMessage = new EventsDto().digProgrStatus(new DigitalProgressStatusDto()
+                .status(SENT.getStatusTransactionTableCompliant())
+                .generatedMessage(new GeneratedMessageDto().id("id").system("system"))
+                .eventTimestamp(now));
+
+        Assertions.assertFalse(CompareUtils.isSameEvent(List.of(lastEventWithGeneratedMessage), newEventWithoutGeneratedMessage, SENT.getStatusTransactionTableCompliant()));
+    }
+
+    @Test
+    void isSameEventDigitalWithGeneratedMessageOnNewEventOnly_false() {
+        OffsetDateTime now = OffsetDateTime.now().truncatedTo(ChronoUnit.SECONDS);
+        DigitalProgressStatusDto newEventWithGeneratedMessage = new DigitalProgressStatusDto()
+                .status(SENT.getStatusTransactionTableCompliant())
+                .generatedMessage(new GeneratedMessageDto().id("id").system("system"))
+                .eventTimestamp(now);
+        EventsDto lastEventWithoutGeneratedMessage = new EventsDto().digProgrStatus(new DigitalProgressStatusDto()
+                .status(SENT.getStatusTransactionTableCompliant())
+                .eventTimestamp(now));
+
+        Assertions.assertFalse(CompareUtils.isSameEvent(List.of(lastEventWithoutGeneratedMessage), newEventWithGeneratedMessage, SENT.getStatusTransactionTableCompliant()));
+    }
+
+    @Test
     void isSameEventPaperOk() {
         OffsetDateTime now = OffsetDateTime.now().truncatedTo(ChronoUnit.SECONDS);
         PaperProgressStatusDto paperProgressStatusDto = new PaperProgressStatusDto()

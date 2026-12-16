@@ -7,6 +7,5 @@ import reactor.core.publisher.Mono;
 public interface NotificationTrackerService {
 
     Mono<Void> handleRequestStatusChange(NotificationTrackerQueueDto notificationTrackerQueueDto, String processId, String ntStatoQueueName, String ntStatoDlqQueueName, Acknowledgement acknowledgment);
-    Mono<Void> handleRequestStatusChange(NotificationTrackerQueueDto notificationTrackerQueueDto, String processId, String ntStatoQueueName, String ntStatoDlqQueueName, Acknowledgement acknowledgment, int receiveCount);
     Mono<Void> handleMessageFromErrorQueue(NotificationTrackerQueueDto notificationTrackerQueueDto, String ntStatoQueueName, Acknowledgement acknowledgment);
 }

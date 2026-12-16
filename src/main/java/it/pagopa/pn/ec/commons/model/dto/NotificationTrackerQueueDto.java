@@ -25,6 +25,7 @@ public class NotificationTrackerQueueDto extends PresaInCaricoInfo {
     DigitalProgressStatusDto digitalProgressStatusDto;
     PaperProgressStatusDto paperProgressStatusDto;
     int retry;
+    boolean publishOnly;
 
     @SuppressWarnings("all")
     private static NotificationTrackerQueueDto createNotificationTrackerQueueDto(PresaInCaricoInfo presaInCaricoInfo, String nextStatus) {

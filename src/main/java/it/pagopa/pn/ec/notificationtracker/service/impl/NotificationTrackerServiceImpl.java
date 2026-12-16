@@ -57,13 +57,6 @@ public class NotificationTrackerServiceImpl implements NotificationTrackerServic
     @Override
     public Mono<Void> handleRequestStatusChange(NotificationTrackerQueueDto notificationTrackerQueueDto, String processId,
                                                 String ntStatoQueueName, String ntStatoErroreQueueName, Acknowledgement acknowledgment) {
-        return handleRequestStatusChange(notificationTrackerQueueDto, processId, ntStatoQueueName, ntStatoErroreQueueName, acknowledgment, 1);
-    }
-
-    @Override
-    public Mono<Void> handleRequestStatusChange(NotificationTrackerQueueDto notificationTrackerQueueDto, String processId,
-                                                String ntStatoQueueName, String ntStatoErroreQueueName, Acknowledgement acknowledgment,
-                                                int receiveCount) {
         var nextStatus = notificationTrackerQueueDto.getNextStatus();
         var xPagopaExtchCxId = notificationTrackerQueueDto.getXPagopaExtchCxId();
         String sRequestId = notificationTrackerQueueDto.getRequestIdx();
@@ -77,30 +70,31 @@ public class NotificationTrackerServiceImpl implements NotificationTrackerServic
                                     .flatMap(requestDto ->
                                     {
                                         List<EventsDto> eventsList = requestDto.getRequestMetadata().getEventsList();
-                                        Optional<EventsDto> sameEvent = Optional.empty();
+                                        DigitalProgressStatusDto digitalProgressStatusDto = notificationTrackerQueueDto.getDigitalProgressStatusDto();
 
-                                        if (!Objects.isNull(eventsList) && !eventsList.isEmpty()) {
-
-                                            DigitalProgressStatusDto digitalProgressStatusDto = notificationTrackerQueueDto.getDigitalProgressStatusDto();
-
-                                            if (digitalProgressStatusDto != null) {
-                                                sameEvent = findSameEvent(eventsList, digitalProgressStatusDto, notificationTrackerQueueDto.getNextStatus());
-                                            }
+                                        if (Objects.isNull(eventsList) || eventsList.isEmpty() || digitalProgressStatusDto == null) {
+                                            return Mono.just(requestDto);
                                         }
 
-                                        log.debug(NT_HANDLE_REQUEST_STATUS_CHANGE + "'{}' - isSameEvent : {}", concatRequestId, sameEvent.isPresent());
-
-                                        if (sameEvent.isPresent()) {
-                                            if (receiveCount <= 1) {
-                                                log.info(NT_HANDLE_REQUEST_STATUS_CHANGE + "'{}' - duplicate discarded", concatRequestId);
-                                                return Mono.<RequestDto>empty();
+                                        if (notificationTrackerQueueDto.isPublishOnly()) {
+                                            Optional<EventsDto> sameEvent = findSameEvent(eventsList, digitalProgressStatusDto, nextStatus);
+                                            log.debug(NT_HANDLE_REQUEST_STATUS_CHANGE + "'{}' - isSameEvent : {}", concatRequestId, sameEvent.isPresent());
+                                            if (sameEvent.isPresent()) {
+                                                var eventToRepublish = sameEvent.get();
+                                                log.info(NT_HANDLE_REQUEST_STATUS_CHANGE + "'{}' - publishOnly message, publishing the registered event", concatRequestId);
+                                                return callMachinaStati.statusDecode(xPagopaExtchCxId, processId, nextStatus)
+                                                                       .filter(decodeResponse -> decodeResponse.getLogicStatus() != null)
+                                                                       .flatMap(decodeResponse -> publishOrResend(notificationTrackerQueueDto, processId, xPagopaExtchCxId, requestDto, decodeResponse, eventToRepublish, ntStatoQueueName, ntStatoErroreQueueName, concatRequestId))
+                                                                       .then(Mono.<RequestDto>empty());
                                             }
-                                            var eventToRepublish = sameEvent.get();
-                                            log.info(NT_HANDLE_REQUEST_STATUS_CHANGE + "'{}' - redelivery of an already registered event, republishing", concatRequestId);
-                                            return callMachinaStati.statusDecode(xPagopaExtchCxId, processId, nextStatus)
-                                                                   .filter(decodeResponse -> decodeResponse.getLogicStatus() != null)
-                                                                   .flatMap(decodeResponse -> buildAndPublishEvent(notificationTrackerQueueDto, processId, xPagopaExtchCxId, requestDto, decodeResponse, eventToRepublish))
-                                                                   .then(Mono.<RequestDto>empty());
+                                            return Mono.just(requestDto);
+                                        }
+
+                                        boolean sameEvent = isSameEvent(eventsList, digitalProgressStatusDto, nextStatus);
+                                        log.debug(NT_HANDLE_REQUEST_STATUS_CHANGE + "'{}' - isSameEvent : {}", concatRequestId, sameEvent);
+                                        if (sameEvent) {
+                                            log.info(NT_HANDLE_REQUEST_STATUS_CHANGE + "'{}' - duplicate discarded", concatRequestId);
+                                            return Mono.<RequestDto>empty();
                                         }
 
                                         return Mono.just(requestDto);
@@ -151,24 +145,41 @@ public class NotificationTrackerServiceImpl implements NotificationTrackerServic
                                     .flatMap(objects -> {
                                         var eventsList = objects.getT2().getRequestMetadata().getEventsList();
                                         var lastEvent = eventsList.get(eventsList.size() - 1);
-                                        return buildAndPublishEvent(notificationTrackerQueueDto, processId, xPagopaExtchCxId, objects.getT2(), objects.getT1(), lastEvent);
+                                        return publishOrResend(notificationTrackerQueueDto, processId, xPagopaExtchCxId, objects.getT2(), objects.getT1(), lastEvent, ntStatoQueueName, ntStatoErroreQueueName, concatRequestId);
                                     })
                                     .then()
                                     .doOnError(InvalidNextStatusException.class, throwable -> log.debug(EXCEPTION_IN_PROCESS_FOR, NT_HANDLE_REQUEST_STATUS_CHANGE, concatRequestId, throwable, throwable.getMessage()))
-                                    .onErrorResume(InvalidNextStatusException.class, e -> {
-                                        var retry = notificationTrackerQueueDto.getRetry();
-                                        notificationTrackerQueueDto.setRetry(retry + 1);
-                                        if (retry < 5) {
-                                            return sqsService.send(ntStatoQueueName, notificationTrackerQueueDto).then();
-                                        } else {
-                                            return sqsService.send(ntStatoErroreQueueName, notificationTrackerQueueDto).then();
-                                        }
-                                    })
+                                    .onErrorResume(InvalidNextStatusException.class, e -> resend(notificationTrackerQueueDto, ntStatoQueueName, ntStatoErroreQueueName))
                                     .doOnSuccess(result -> {
                                         log.info(SUCCESSFUL_OPERATION_ON_LABEL, concatRequestId, NT_HANDLE_REQUEST_STATUS_CHANGE, result);
                                     })
                                     .then(Mono.defer(() -> Mono.fromFuture(acknowledgment.acknowledgeAsync())))
                                     .doOnError(throwable -> log.warn(EXCEPTION_IN_PROCESS_FOR, NT_HANDLE_REQUEST_STATUS_CHANGE, concatRequestId, throwable, throwable.getMessage()));
+    }
+
+    private Mono<Void> resend(NotificationTrackerQueueDto notificationTrackerQueueDto, String ntStatoQueueName, String ntStatoErroreQueueName) {
+        var retry = notificationTrackerQueueDto.getRetry();
+        notificationTrackerQueueDto.setRetry(retry + 1);
+        if (retry < 5) {
+            return sqsService.send(ntStatoQueueName, notificationTrackerQueueDto).then();
+        } else {
+            return sqsService.send(ntStatoErroreQueueName, notificationTrackerQueueDto).then();
+        }
+    }
+
+    private Mono<Void> publishOrResend(NotificationTrackerQueueDto notificationTrackerQueueDto, String processId, String xPagopaExtchCxId,
+                                       RequestDto requestDto, MacchinaStatiDecodeResponseDto macchinaStatiDecodeResponseDto, EventsDto eventToPublish,
+                                       String ntStatoQueueName, String ntStatoErroreQueueName, String concatRequestId) {
+        return buildAndPublishEvent(notificationTrackerQueueDto, processId, xPagopaExtchCxId, requestDto, macchinaStatiDecodeResponseDto, eventToPublish)
+                .then()
+                .onErrorResume(throwable -> {
+                    if (!transactionProcessProperties.getPec().equals(processId)) {
+                        return Mono.error(throwable);
+                    }
+                    log.warn(NT_HANDLE_REQUEST_STATUS_CHANGE + "'{}' - event publication failed, resending as publishOnly: {}", concatRequestId, throwable.getMessage());
+                    notificationTrackerQueueDto.setPublishOnly(true);
+                    return resend(notificationTrackerQueueDto, ntStatoQueueName, ntStatoErroreQueueName);
+                });
     }
 
     private Mono<PutEventsResponse> buildAndPublishEvent(NotificationTrackerQueueDto notificationTrackerQueueDto, String processId, String xPagopaExtchCxId,

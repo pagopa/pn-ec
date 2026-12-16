@@ -15,16 +15,22 @@ public class CompareUtils {
     }
 
     public static boolean isSameEvent(List<EventsDto> lastEvents, DigitalProgressStatusDto newEvent, String nextStatus) {
-        return findSameEvent(lastEvents, newEvent, nextStatus).isPresent();
+        return lastEvents.stream().map(EventsDto::getDigProgrStatus).anyMatch(lastEvent -> isSameTimestampAndStatus(lastEvent, newEvent, nextStatus)
+                && lastEvent.getGeneratedMessage() != null && newEvent.getGeneratedMessage() != null
+                && isSameGeneratedMessage(lastEvent.getGeneratedMessage(), newEvent.getGeneratedMessage()));
     }
 
     public static Optional<EventsDto> findSameEvent(List<EventsDto> lastEvents, DigitalProgressStatusDto newEvent, String nextStatus) {
         return lastEvents.stream().filter(event -> {
             var lastEvent = event.getDigProgrStatus();
-            return lastEvent.getEventTimestamp().equals(newEvent.getEventTimestamp().truncatedTo(SECONDS))
-                    && lastEvent.getStatus().equals(nextStatus)
+            return isSameTimestampAndStatus(lastEvent, newEvent, nextStatus)
                     && isSameGeneratedMessage(lastEvent.getGeneratedMessage(), newEvent.getGeneratedMessage());
         }).findFirst();
+    }
+
+    private static boolean isSameTimestampAndStatus(DigitalProgressStatusDto lastEvent, DigitalProgressStatusDto newEvent, String nextStatus) {
+        return lastEvent.getEventTimestamp().equals(newEvent.getEventTimestamp().truncatedTo(SECONDS))
+                && lastEvent.getStatus().equals(nextStatus);
     }
 
     private static boolean isSameGeneratedMessage(GeneratedMessageDto lastMessage, GeneratedMessageDto newMessage) {
