@@ -8,6 +8,7 @@ import it.pagopa.pn.ec.commons.model.dto.MacchinaStatiDecodeResponseDto;
 import it.pagopa.pn.ec.commons.model.dto.MacchinaStatiValidateStatoResponseDto;
 import it.pagopa.pn.ec.commons.model.dto.NotificationTrackerQueueDto;
 import it.pagopa.pn.ec.commons.model.pojo.request.PresaInCaricoInfo;
+import it.pagopa.pn.ec.commons.model.pojo.request.StepError;
 import it.pagopa.pn.ec.commons.rest.call.ec.gestorerepository.GestoreRepositoryCall;
 import it.pagopa.pn.ec.commons.rest.call.machinestate.CallMacchinaStati;
 import it.pagopa.pn.ec.commons.service.SqsService;
@@ -26,6 +27,7 @@ import org.junit.jupiter.api.*;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.NullSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
@@ -39,12 +41,14 @@ import software.amazon.awssdk.enhanced.dynamodb.DynamoDbTable;
 import software.amazon.awssdk.enhanced.dynamodb.TableSchema;
 import software.amazon.awssdk.services.sqs.SqsAsyncClient;
 import software.amazon.awssdk.services.sqs.model.SendMessageRequest;
+import software.amazon.awssdk.services.sqs.model.SendMessageResponse;
 import software.amazon.awssdk.services.sqs.model.SqsException;
 
 import java.io.BufferedReader;
 import java.io.FileReader;
 import java.io.IOException;
 import java.time.OffsetDateTime;
+import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
@@ -54,6 +58,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 
 import static it.pagopa.pn.ec.commons.constant.Status.*;
+import static it.pagopa.pn.ec.commons.model.pojo.request.StepError.StepErrorEnum.EVENT_BRIDGE_PUBLISH_STEP;
 import static org.mockito.Mockito.*;
 
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
@@ -82,6 +87,8 @@ class NotificationTrackerMessageReceiverTest {
     Acknowledgement acknowledgment;
     @Autowired
     RestUtils restUtils;
+    @Autowired
+    private ObjectMapper objectMapper;
     private static final String SMS_REQUEST_IDX = "SMS_REQUEST_IDX";
     private static final String EMAIL_REQUEST_IDX = "EMAIL_REQUEST_IDX";
     private static final String PEC_REQUEST_IDX = "PEC_REQUEST_IDX";
@@ -92,6 +99,9 @@ class NotificationTrackerMessageReceiverTest {
     private static final String PAPER_REQUEST_IDX_PRINTER_DU = "PAPER_REQUEST_IDX_PRINTER_DU";
     private static final String CLIENT_ID = "CLIENT_ID";
     private static final String EXTERNAL_CHANNEL_REWORK_OUTCOME_EVENT = "ExternalChannelReworkOutcomeEvent";
+    private static final String PEC_DUPLICATE_ID = "PEC_DUPLICATE_ID";
+    private static final String PEC_DUPLICATE_SYSTEM = "PEC_DUPLICATE_SYSTEM";
+    private static final String PEC_SENT_LOGIC_STATUS = "C000";
 
     private static final List<JSONObject> stateMachine = new ArrayList<>();
 
@@ -528,6 +538,270 @@ class NotificationTrackerMessageReceiverTest {
         Assertions.assertEquals("DUPLICATED", attachment.getOriginType());
     }
 
+
+    @Test
+    void pecNtPutEventsKo_resentWithPublishStepAndAck() {
+        Mockito.when(acknowledgment.acknowledgeAsync()).thenReturn(CompletableFuture.completedFuture(null));
+        when(callMacchinaStati.statusValidation(anyString(), anyString(), anyString(), anyString())).thenReturn(Mono.just(new MacchinaStatiValidateStatoResponseDto()));
+        mockStatusDecode();
+        doReturn(Mono.error(new RuntimeException("putEvents ko"))).when(putEvents).putEventExternal(any(SingleStatusUpdate.class), anyString(), anyString());
+        doReturn(Mono.just(SendMessageResponse.builder().build())).when(sqsService).send(anyString(), any(NotificationTrackerQueueDto.class));
+        NotificationTrackerQueueDto notificationTrackerQueueDto = buildPecQueueDto(SENT, OffsetDateTime.now(), "PEC_T5_ID");
+
+        notificationTrackerMessageReceiver.receivePecObjectMessage(notificationTrackerQueueDto, acknowledgment);
+
+        verify(gestoreRepositoryCall, times(1)).patchRichiestaEvent(anyString(), anyString(), any(EventsDto.class));
+        verify(putEvents, times(1)).putEventExternal(any(SingleStatusUpdate.class), eq(pnEcConfig.getCommons().getTransactionProcess().getPec()), anyString());
+        ArgumentCaptor<NotificationTrackerQueueDto> resentDtoCaptor = ArgumentCaptor.forClass(NotificationTrackerQueueDto.class);
+        verify(sqsService, times(1)).send(eq(pnEcConfig.getNotificationTracker().getSqsQueue().getStatoPecName()), resentDtoCaptor.capture());
+        Assertions.assertEquals(EVENT_BRIDGE_PUBLISH_STEP, resentDtoCaptor.getValue().getStepError().getStep());
+        Assertions.assertEquals(1, resentDtoCaptor.getValue().getRetry());
+        verify(acknowledgment, times(1)).acknowledgeAsync();
+    }
+
+    @Test
+    void pecNtPutEventsKoAfterFiveRetries_resentToErrorQueue() {
+        Mockito.when(acknowledgment.acknowledgeAsync()).thenReturn(CompletableFuture.completedFuture(null));
+        when(callMacchinaStati.statusValidation(anyString(), anyString(), anyString(), anyString())).thenReturn(Mono.just(new MacchinaStatiValidateStatoResponseDto()));
+        mockStatusDecode();
+        doReturn(Mono.error(new RuntimeException("putEvents ko"))).when(putEvents).putEventExternal(any(SingleStatusUpdate.class), anyString(), anyString());
+        doReturn(Mono.just(SendMessageResponse.builder().build())).when(sqsService).send(anyString(), any(NotificationTrackerQueueDto.class));
+        NotificationTrackerQueueDto notificationTrackerQueueDto = buildPecQueueDto(SENT, OffsetDateTime.now(), "PEC_T5_ID");
+        notificationTrackerQueueDto.setRetry(5);
+
+        notificationTrackerMessageReceiver.receivePecObjectMessage(notificationTrackerQueueDto, acknowledgment);
+
+        ArgumentCaptor<NotificationTrackerQueueDto> resentDtoCaptor = ArgumentCaptor.forClass(NotificationTrackerQueueDto.class);
+        verify(sqsService, times(1)).send(eq(pnEcConfig.getNotificationTracker().getSqsQueue().getStatoPecErratoName()), resentDtoCaptor.capture());
+        verify(sqsService, never()).send(eq(pnEcConfig.getNotificationTracker().getSqsQueue().getStatoPecName()), any(NotificationTrackerQueueDto.class));
+        Assertions.assertEquals(EVENT_BRIDGE_PUBLISH_STEP, resentDtoCaptor.getValue().getStepError().getStep());
+        Assertions.assertEquals(6, resentDtoCaptor.getValue().getRetry());
+        verify(acknowledgment, times(1)).acknowledgeAsync();
+    }
+
+    @Test
+    void sercqNtPutEventsKo_noResendNoAck() {
+        Mockito.when(acknowledgment.acknowledgeAsync()).thenReturn(CompletableFuture.completedFuture(null));
+        when(callMacchinaStati.statusValidation(anyString(), anyString(), anyString(), anyString())).thenReturn(Mono.just(new MacchinaStatiValidateStatoResponseDto()));
+        mockStatusDecode();
+        doReturn(Mono.error(new RuntimeException("putEvents ko"))).when(putEvents).putEventExternal(any(SingleStatusUpdate.class), anyString(), anyString());
+        PresaInCaricoInfo presaInCaricoInfo = PresaInCaricoInfo.builder().requestIdx(SERCQ_REQUEST_IDX).xPagopaExtchCxId(CLIENT_ID).build();
+        DigitalProgressStatusDto digitalProgressStatusDto = new DigitalProgressStatusDto().status(RETRY.getStatusTransactionTableCompliant());
+        NotificationTrackerQueueDto notificationTrackerQueueDto = NotificationTrackerQueueDto.createNotificationTrackerQueueDtoDigital(presaInCaricoInfo, SENT.getStatusTransactionTableCompliant(), digitalProgressStatusDto);
+
+        Assertions.assertThrows(RuntimeException.class, () -> notificationTrackerMessageReceiver.receiveSercqObjectMessage(notificationTrackerQueueDto, acknowledgment));
+
+        verify(putEvents, times(1)).putEventExternal(any(SingleStatusUpdate.class), eq(pnEcConfig.getCommons().getTransactionProcess().getSercq()), anyString());
+        verify(sqsService, never()).send(anyString(), any(NotificationTrackerQueueDto.class));
+        verify(acknowledgment, never()).acknowledgeAsync();
+    }
+
+    @Test
+    void pecNtPublishStep_publishWithoutValidationOrPatchAndAck() {
+        Mockito.when(acknowledgment.acknowledgeAsync()).thenReturn(CompletableFuture.completedFuture(null));
+        mockStatusDecode();
+        OffsetDateTime eventTimestamp = OffsetDateTime.now().truncatedTo(ChronoUnit.SECONDS);
+        mockGetRichiestaWithEvents(List.of(buildPecEvent(SENT, eventTimestamp, PEC_DUPLICATE_ID)));
+        NotificationTrackerQueueDto notificationTrackerQueueDto = buildPecQueueDto(SENT, eventTimestamp, PEC_DUPLICATE_ID);
+        notificationTrackerQueueDto.setStepError(StepError.builder().step(EVENT_BRIDGE_PUBLISH_STEP).build());
+
+        notificationTrackerMessageReceiver.receivePecObjectMessage(notificationTrackerQueueDto, acknowledgment);
+
+        verify(callMacchinaStati, never()).statusValidation(anyString(), anyString(), anyString(), anyString());
+        verify(gestoreRepositoryCall, never()).patchRichiestaEvent(anyString(), anyString(), any(EventsDto.class));
+        verify(putEvents, times(1)).putEventExternal(any(SingleStatusUpdate.class), eq(pnEcConfig.getCommons().getTransactionProcess().getPec()), anyString());
+        verify(acknowledgment, times(1)).acknowledgeAsync();
+    }
+
+    @Test
+    void pecNtSameEventWithoutPublishStep_discardedWithoutPatchOrPublishAndAck() {
+        Mockito.when(acknowledgment.acknowledgeAsync()).thenReturn(CompletableFuture.completedFuture(null));
+        mockStatusDecode();
+        OffsetDateTime eventTimestamp = OffsetDateTime.now().truncatedTo(ChronoUnit.SECONDS);
+        mockGetRichiestaWithEvents(List.of(buildPecEvent(SENT, eventTimestamp, PEC_DUPLICATE_ID)));
+        NotificationTrackerQueueDto notificationTrackerQueueDto = buildPecQueueDto(SENT, eventTimestamp, PEC_DUPLICATE_ID);
+
+        notificationTrackerMessageReceiver.receivePecObjectMessage(notificationTrackerQueueDto, acknowledgment);
+
+        verify(gestoreRepositoryCall, never()).patchRichiestaEvent(anyString(), anyString(), any(EventsDto.class));
+        verify(putEvents, never()).putEventExternal(any(SingleStatusUpdate.class), anyString(), anyString());
+        verify(acknowledgment, times(1)).acknowledgeAsync();
+    }
+
+    @Test
+    void pecNtPublishStepWithLaterEvent_publishesFoundEvent() {
+        Mockito.when(acknowledgment.acknowledgeAsync()).thenReturn(CompletableFuture.completedFuture(null));
+        mockStatusDecode();
+        OffsetDateTime eventTimestamp = OffsetDateTime.now().minusMinutes(5).truncatedTo(ChronoUnit.SECONDS);
+        OffsetDateTime laterEventTimestamp = eventTimestamp.plusMinutes(3);
+        mockGetRichiestaWithEvents(List.of(buildPecEvent(SENT, eventTimestamp, PEC_DUPLICATE_ID),
+                                           buildPecEvent(ERROR, laterEventTimestamp, "PEC_LATER_ID")));
+        NotificationTrackerQueueDto notificationTrackerQueueDto = buildPecQueueDto(SENT, eventTimestamp, PEC_DUPLICATE_ID);
+        notificationTrackerQueueDto.setStepError(StepError.builder().step(EVENT_BRIDGE_PUBLISH_STEP).build());
+        String pecProcessId = pnEcConfig.getCommons().getTransactionProcess().getPec();
+
+        notificationTrackerMessageReceiver.receivePecObjectMessage(notificationTrackerQueueDto, acknowledgment);
+
+        ArgumentCaptor<SingleStatusUpdate> singleStatusUpdateCaptor = ArgumentCaptor.forClass(SingleStatusUpdate.class);
+        verify(putEvents, times(1)).putEventExternal(singleStatusUpdateCaptor.capture(), eq(pecProcessId), anyString());
+        LegalMessageSentDetails legalMessageSentDetails = singleStatusUpdateCaptor.getValue().getDigitalLegal();
+        Assertions.assertEquals(eventTimestamp, legalMessageSentDetails.getEventTimestamp());
+        Assertions.assertEquals(LegalMessageSentDetails.EventCodeEnum.fromValue(PEC_SENT_LOGIC_STATUS), legalMessageSentDetails.getEventCode());
+        Assertions.assertEquals(PEC_DUPLICATE_ID, legalMessageSentDetails.getGeneratedMessage().getId());
+    }
+
+    @Test
+    void pecNtPublishStepEventNotFound_processedNormally() {
+        Mockito.when(acknowledgment.acknowledgeAsync()).thenReturn(CompletableFuture.completedFuture(null));
+        when(callMacchinaStati.statusValidation(anyString(), anyString(), anyString(), anyString())).thenReturn(Mono.just(new MacchinaStatiValidateStatoResponseDto()));
+        mockStatusDecode();
+        NotificationTrackerQueueDto notificationTrackerQueueDto = buildPecQueueDto(SENT, OffsetDateTime.now(), "PEC_NOT_FOUND_ID");
+        notificationTrackerQueueDto.setStepError(StepError.builder().step(EVENT_BRIDGE_PUBLISH_STEP).build());
+
+        notificationTrackerMessageReceiver.receivePecObjectMessage(notificationTrackerQueueDto, acknowledgment);
+
+        verify(callMacchinaStati, times(1)).statusValidation(anyString(), anyString(), anyString(), anyString());
+        verify(gestoreRepositoryCall, times(1)).patchRichiestaEvent(anyString(), anyString(), any(EventsDto.class));
+        verify(putEvents, times(1)).putEventExternal(any(SingleStatusUpdate.class), eq(pnEcConfig.getCommons().getTransactionProcess().getPec()), anyString());
+        verify(acknowledgment, times(1)).acknowledgeAsync();
+    }
+
+    @Test
+    void pecNtPublishStepPutEventsKo_resentAgainAndAck() {
+        Mockito.when(acknowledgment.acknowledgeAsync()).thenReturn(CompletableFuture.completedFuture(null));
+        mockStatusDecode();
+        doReturn(Mono.error(new RuntimeException("putEvents ko"))).when(putEvents).putEventExternal(any(SingleStatusUpdate.class), anyString(), anyString());
+        doReturn(Mono.just(SendMessageResponse.builder().build())).when(sqsService).send(anyString(), any(NotificationTrackerQueueDto.class));
+        OffsetDateTime eventTimestamp = OffsetDateTime.now().truncatedTo(ChronoUnit.SECONDS);
+        mockGetRichiestaWithEvents(List.of(buildPecEvent(SENT, eventTimestamp, PEC_DUPLICATE_ID)));
+        NotificationTrackerQueueDto notificationTrackerQueueDto = buildPecQueueDto(SENT, eventTimestamp, PEC_DUPLICATE_ID);
+        notificationTrackerQueueDto.setStepError(StepError.builder().step(EVENT_BRIDGE_PUBLISH_STEP).build());
+        notificationTrackerQueueDto.setRetry(1);
+
+        notificationTrackerMessageReceiver.receivePecObjectMessage(notificationTrackerQueueDto, acknowledgment);
+
+        verify(gestoreRepositoryCall, never()).patchRichiestaEvent(anyString(), anyString(), any(EventsDto.class));
+        verify(putEvents, times(1)).putEventExternal(any(SingleStatusUpdate.class), eq(pnEcConfig.getCommons().getTransactionProcess().getPec()), anyString());
+        ArgumentCaptor<NotificationTrackerQueueDto> resentDtoCaptor = ArgumentCaptor.forClass(NotificationTrackerQueueDto.class);
+        verify(sqsService, times(1)).send(eq(pnEcConfig.getNotificationTracker().getSqsQueue().getStatoPecName()), resentDtoCaptor.capture());
+        Assertions.assertEquals(EVENT_BRIDGE_PUBLISH_STEP, resentDtoCaptor.getValue().getStepError().getStep());
+        Assertions.assertEquals(2, resentDtoCaptor.getValue().getRetry());
+        verify(acknowledgment, times(1)).acknowledgeAsync();
+    }
+
+    @Test
+    void pecNtPublishStepNullLogicStatus_noPublishAndAck() {
+        Mockito.when(acknowledgment.acknowledgeAsync()).thenReturn(CompletableFuture.completedFuture(null));
+        when(callMacchinaStati.statusDecode(anyString(), anyString(), anyString())).thenReturn(Mono.just(MacchinaStatiDecodeResponseDto.builder().externalStatus("EXT_STATUS").build()));
+        OffsetDateTime eventTimestamp = OffsetDateTime.now().truncatedTo(ChronoUnit.SECONDS);
+        mockGetRichiestaWithEvents(List.of(buildPecEvent(SENT, eventTimestamp, PEC_DUPLICATE_ID)));
+        NotificationTrackerQueueDto notificationTrackerQueueDto = buildPecQueueDto(SENT, eventTimestamp, PEC_DUPLICATE_ID);
+        notificationTrackerQueueDto.setStepError(StepError.builder().step(EVENT_BRIDGE_PUBLISH_STEP).build());
+
+        notificationTrackerMessageReceiver.receivePecObjectMessage(notificationTrackerQueueDto, acknowledgment);
+
+        verify(callMacchinaStati, times(1)).statusDecode(anyString(), anyString(), anyString());
+        verify(gestoreRepositoryCall, never()).patchRichiestaEvent(anyString(), anyString(), any(EventsDto.class));
+        verify(putEvents, never()).putEventExternal(any(SingleStatusUpdate.class), anyString(), anyString());
+        verify(acknowledgment, times(1)).acknowledgeAsync();
+    }
+
+    @Test
+    void pecNtPublishStepWithoutGeneratedMessage_publishWithoutPatchAndAck() {
+        Mockito.when(acknowledgment.acknowledgeAsync()).thenReturn(CompletableFuture.completedFuture(null));
+        mockStatusDecode();
+        OffsetDateTime eventTimestamp = OffsetDateTime.now().truncatedTo(ChronoUnit.SECONDS);
+        mockGetRichiestaWithEvents(List.of(new EventsDto().digProgrStatus(new DigitalProgressStatusDto().status(ADDRESS_ERROR.getStatusTransactionTableCompliant())
+                                                                                                         .eventTimestamp(eventTimestamp))));
+        NotificationTrackerQueueDto notificationTrackerQueueDto = buildPecQueueDto(ADDRESS_ERROR, eventTimestamp, PEC_DUPLICATE_ID);
+        notificationTrackerQueueDto.getDigitalProgressStatusDto().setGeneratedMessage(null);
+        notificationTrackerQueueDto.setStepError(StepError.builder().step(EVENT_BRIDGE_PUBLISH_STEP).build());
+        String pecProcessId = pnEcConfig.getCommons().getTransactionProcess().getPec();
+
+        notificationTrackerMessageReceiver.receivePecObjectMessage(notificationTrackerQueueDto, acknowledgment);
+
+        verify(callMacchinaStati, never()).statusValidation(anyString(), anyString(), anyString(), anyString());
+        verify(gestoreRepositoryCall, never()).patchRichiestaEvent(anyString(), anyString(), any(EventsDto.class));
+        ArgumentCaptor<SingleStatusUpdate> singleStatusUpdateCaptor = ArgumentCaptor.forClass(SingleStatusUpdate.class);
+        verify(putEvents, times(1)).putEventExternal(singleStatusUpdateCaptor.capture(), eq(pecProcessId), anyString());
+        Assertions.assertEquals(eventTimestamp, singleStatusUpdateCaptor.getValue().getDigitalLegal().getEventTimestamp());
+        verify(acknowledgment, times(1)).acknowledgeAsync();
+    }
+
+    @Test
+    void pecNtSameEventWithoutGeneratedMessageRedelivered_processedAgain() {
+        Mockito.when(acknowledgment.acknowledgeAsync()).thenReturn(CompletableFuture.completedFuture(null));
+        when(callMacchinaStati.statusValidation(anyString(), anyString(), anyString(), anyString())).thenReturn(Mono.just(new MacchinaStatiValidateStatoResponseDto()));
+        mockStatusDecode();
+        OffsetDateTime eventTimestamp = OffsetDateTime.now().truncatedTo(ChronoUnit.SECONDS);
+        mockGetRichiestaWithEvents(List.of(new EventsDto().digProgrStatus(new DigitalProgressStatusDto().status(ADDRESS_ERROR.getStatusTransactionTableCompliant())
+                                                                                                         .eventTimestamp(eventTimestamp))));
+        NotificationTrackerQueueDto notificationTrackerQueueDto = buildPecQueueDto(ADDRESS_ERROR, eventTimestamp, PEC_DUPLICATE_ID);
+        notificationTrackerQueueDto.getDigitalProgressStatusDto().setGeneratedMessage(null);
+
+        notificationTrackerMessageReceiver.receivePecObjectMessage(notificationTrackerQueueDto, acknowledgment);
+
+        verify(callMacchinaStati, times(1)).statusValidation(anyString(), anyString(), anyString(), anyString());
+        verify(gestoreRepositoryCall, times(1)).patchRichiestaEvent(anyString(), anyString(), any(EventsDto.class));
+        verify(putEvents, times(1)).putEventExternal(any(SingleStatusUpdate.class), eq(pnEcConfig.getCommons().getTransactionProcess().getPec()), anyString());
+        verify(acknowledgment, times(1)).acknowledgeAsync();
+    }
+
+    @Test
+    void pecNtPublishStepFromErrorQueue_resentToStatoKeepingPublishStep() {
+        Mockito.when(acknowledgment.acknowledgeAsync()).thenReturn(CompletableFuture.completedFuture(null));
+        doReturn(Mono.just(SendMessageResponse.builder().build())).when(sqsService).send(anyString(), any(NotificationTrackerQueueDto.class));
+        NotificationTrackerQueueDto notificationTrackerQueueDto = buildPecQueueDto(SENT, OffsetDateTime.now(), PEC_DUPLICATE_ID);
+        notificationTrackerQueueDto.setStepError(StepError.builder().step(EVENT_BRIDGE_PUBLISH_STEP).build());
+        notificationTrackerQueueDto.setRetry(6);
+
+        notificationTrackerMessageReceiver.receivePecObjectFromErrorQueue(notificationTrackerQueueDto, acknowledgment);
+
+        ArgumentCaptor<NotificationTrackerQueueDto> resentDtoCaptor = ArgumentCaptor.forClass(NotificationTrackerQueueDto.class);
+        verify(sqsService, times(1)).send(eq(pnEcConfig.getNotificationTracker().getSqsQueue().getStatoPecName()), resentDtoCaptor.capture());
+        Assertions.assertEquals(EVENT_BRIDGE_PUBLISH_STEP, resentDtoCaptor.getValue().getStepError().getStep());
+        Assertions.assertEquals(0, resentDtoCaptor.getValue().getRetry());
+        verify(acknowledgment, times(1)).acknowledgeAsync();
+    }
+
+    @Test
+    void pecNtPublishStepMessage_jsonRoundTripKeepsStep() throws JsonProcessingException {
+        NotificationTrackerQueueDto notificationTrackerQueueDto = buildPecQueueDto(SENT, OffsetDateTime.now(), PEC_DUPLICATE_ID);
+        notificationTrackerQueueDto.setStepError(StepError.builder().step(EVENT_BRIDGE_PUBLISH_STEP).build());
+
+        String json = objectMapper.writeValueAsString(notificationTrackerQueueDto);
+        NotificationTrackerQueueDto readDto = objectMapper.readValue(json, NotificationTrackerQueueDto.class);
+
+        Assertions.assertTrue(json.contains("\"EVENT_BRIDGE_PUBLISH_STEP\""));
+        Assertions.assertEquals(EVENT_BRIDGE_PUBLISH_STEP, readDto.getStepError().getStep());
+    }
+
+    private EventsDto buildPecEvent(Status status, OffsetDateTime eventTimestamp, String generatedMessageId) {
+        return new EventsDto().digProgrStatus(new DigitalProgressStatusDto().status(status.getStatusTransactionTableCompliant())
+                                                                           .eventTimestamp(eventTimestamp)
+                                                                           .generatedMessage(new GeneratedMessageDto().id(generatedMessageId)
+                                                                                                                      .system(PEC_DUPLICATE_SYSTEM)));
+    }
+
+    private void mockGetRichiestaWithEvents(List<EventsDto> eventsList) {
+        RequestDto requestDto = new RequestDto().requestIdx(PEC_REQUEST_IDX)
+                                                .xPagopaExtchCxId(CLIENT_ID)
+                                                .statusRequest(BOOKED.getStatusTransactionTableCompliant())
+                                                .requestMetadata(new RequestMetadataDto().eventsList(eventsList));
+        doReturn(Mono.just(requestDto)).when(gestoreRepositoryCall).getRichiesta(anyString(), anyString());
+    }
+
+    private NotificationTrackerQueueDto buildPecQueueDto(Status nextStatus, OffsetDateTime eventTimestamp, String generatedMessageId) {
+        PresaInCaricoInfo presaInCaricoInfo = PresaInCaricoInfo.builder().requestIdx(PEC_REQUEST_IDX).xPagopaExtchCxId(CLIENT_ID).build();
+        DigitalProgressStatusDto digitalProgressStatusDto = new DigitalProgressStatusDto().status(RETRY.getStatusTransactionTableCompliant())
+                                                                                          .generatedMessage(new GeneratedMessageDto().id(generatedMessageId)
+                                                                                                                                     .system(PEC_DUPLICATE_SYSTEM));
+        NotificationTrackerQueueDto notificationTrackerQueueDto = NotificationTrackerQueueDto.createNotificationTrackerQueueDtoDigital(presaInCaricoInfo,
+                                                                                                                                       nextStatus.getStatusTransactionTableCompliant(),
+                                                                                                                                       digitalProgressStatusDto);
+        notificationTrackerQueueDto.getDigitalProgressStatusDto().setEventTimestamp(eventTimestamp);
+        return notificationTrackerQueueDto;
+    }
 
     private NotificationTrackerQueueDto receiveDigitalObjectMessage(String requestId, String processId, Status nextStatus, GeneratedMessageDto generatedMessageDto) {
         //GIVEN

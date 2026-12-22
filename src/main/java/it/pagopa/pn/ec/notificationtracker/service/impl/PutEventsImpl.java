@@ -2,6 +2,7 @@ package it.pagopa.pn.ec.notificationtracker.service.impl;
 
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import it.pagopa.pn.ec.commons.exception.PutEventsFailedEntryException;
 import it.pagopa.pn.ec.configurationproperties.PnEcConfig;
 import it.pagopa.pn.ec.notificationtracker.service.PutEvents;
 import lombok.CustomLog;
@@ -43,7 +44,17 @@ public class PutEventsImpl implements PutEvents {
                                                             .eventBusName(notificationsBusName)
                                                             .build()).flatMap(putEventsRequestEntry -> {
             log.debug("Publish to event bridge with PutEventsRequestEntry ↓\n{}", putEventsRequestEntry);
-            return Mono.fromCompletionStage(eventBrClient.putEvents(builder -> builder.entries(putEventsRequestEntry)))
+            return Mono.defer(() -> Mono.fromCompletionStage(eventBrClient.putEvents(builder -> builder.entries(putEventsRequestEntry))))
+                       .flatMap(response -> {
+                           if (response.failedEntryCount() > 0) {
+                               var failedEntry = response.entries().stream().filter(entry -> entry.errorCode() != null).findFirst().orElse(null);
+                               var errorCode = failedEntry != null ? failedEntry.errorCode() : null;
+                               var errorMessage = failedEntry != null ? failedEntry.errorMessage() : null;
+                               log.error("EventBridge rejected the entry ---> errorCode: {}, errorMessage: {}", errorCode, errorMessage);
+                               return Mono.<PutEventsResponse>error(new PutEventsFailedEntryException(errorCode, errorMessage));
+                           }
+                           return Mono.just(response);
+                       })
                        .doOnError(throwable -> log.error( "EventBridgeClient error ---> {}", throwable.getMessage(), throwable.getCause()))
                        .retryWhen(Retry.backoff(3, Duration.ofSeconds(2)));
 
